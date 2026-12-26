@@ -1,7 +1,7 @@
 name: astrbot_plugin_context_manager
 display_name: 上下文管理
-desc: 在请求模型前自动裁剪历史上下文：清理重复注入块、省略旧媒体、压缩旧工具输出，按轮裁剪并生成摘要，缓解后期上下文膨胀和 token 消耗过快。
-version: 1.0.0
+desc: 让机器人每次只读取短期上下文、长期上下文摘要和当前用户的记忆日记文件：清理历史里的重复注入块、旧媒体和旧工具输出，按轮与 token 预算裁剪短期上下文，把旧轮次压成长期摘要，并读取清理后的日记，缓解后期上下文膨胀和 token 消耗过快。
+version: 1.1.0
 author: 大肥鱼
 repo: https://github.com/2121687933/astrbot_plugin_context_manager
 astrbot_version: ">=4.16,<5"
@@ -11,5 +11,6 @@ support_platforms:
 tags:
   - 上下文
   - 记忆
+  - 日记
   - 工具
   - token
