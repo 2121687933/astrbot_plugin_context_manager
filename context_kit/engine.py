@@ -20,6 +20,7 @@ DEFAULT_STRIP_TAGS = (
     "meme_context",
     "long_term_memory",
     "context_memory",
+    "memory_diary",
     "knowledge_base_context",
 )
 
@@ -70,6 +71,10 @@ class CompactionStats:
     summary_changed: bool = False
     summary_chars: int = 0
     summary_injected: bool = False
+    diary_injected: bool = False
+    diary_chars: int = 0
+    diary_entries: int = 0
+    diary_source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
