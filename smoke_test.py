@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import types
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -117,10 +118,14 @@ def _make_stubs() -> None:
 
 
 class FakeEvent:
-    def __init__(self, umo="qqgroup:10001", admin=False):
+    def __init__(self, umo="qqgroup:10001", admin=False, sender_id=""):
         self.unified_msg_origin = umo
         self._admin = admin
+        self.sender_id = sender_id
         self.stopped = False
+
+    def get_sender_id(self):
+        return self.sender_id
 
     def is_admin(self):
         return self._admin
@@ -271,12 +276,220 @@ async def test_config_clamping(plugin_mod):
             "max_old_message_chars": 1,
             "summary_max_chars": 1,
             "max_context_tokens": -5,
+            "diary_max_chars": 1,
+            "diary_max_entries": 100,
         },
     )
     s = plugin._settings()
     check("keep_recent_turns clamped to >=1", s.keep_recent_turns == 1)
     check("max_context_tokens clamped to >=0", s.max_context_tokens == 0)
     check("summary_max_chars clamped", s.summary_max_chars == 100)
+    check("diary_max_chars clamped", plugin._diary_max_chars() == 100)
+    check("diary_max_entries clamped", plugin._diary_max_entries() == 20)
+
+
+def _write_zip(path: Path, entries: dict[str, str]) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in entries.items():
+            zf.writestr(name, content)
+
+
+async def test_diary_three_layers(plugin_mod):
+    memory_dir = DATA_ROOT / "astrbot_plugin_memory_diary"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    (memory_dir / "auto_diary_users.json").write_text(
+        json.dumps(
+            {
+                "users": {
+                    "u1": {"umo": "qqgroup:diary1", "name": "主人"},
+                    "u2": {"umo": "qqgroup:diary2", "name": "客人"},
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    _write_zip(
+        memory_dir / "diary_u1.zip",
+        {
+            "diaries/20261225.md": "更早的旧日记",
+            "diaries/20261226.md": (
+                "主人今天和机器人聊了天。\n"
+                "<meme_context>不该出现的表情块</meme_context>\n"
+                "【显式交代】\n<knowledge_notes>备注知识块</knowledge_notes>"
+            ),
+        },
+    )
+    _write_zip(
+        memory_dir / "diary_u2.zip",
+        {"diaries/20261226.md": "这是客人的日记内容。"},
+    )
+    (memory_dir / "diary_registry.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "files": {
+                    "diary_u1.zip": {
+                        "owner": "u1",
+                        "updated": "2026-12-26 04:00:00",
+                    },
+                    "diary_u2.zip": {
+                        "owner": "u2",
+                        "updated": "2026-12-26 04:00:00",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    check(
+        "hook priority runs after memory_diary",
+        getattr(plugin_mod.ContextManagerPlugin.on_llm_request, "_llm_priority", None)
+        == -100,
+    )
+
+    cfg = {
+        "enabled": True,
+        "keep_recent_turns": 2,
+        "max_context_tokens": 0,
+        "summary_max_chars": 1000,
+        "log_compactions": False,
+        "diary_enabled": True,
+        "diary_max_entries": 1,
+        "diary_max_chars": 500,
+    }
+    plugin = plugin_mod.ContextManagerPlugin(context=None, config=cfg)
+    old_part = SimpleNamespace(
+        text="<memory_diary>\n旧的原始日记注入\n</memory_diary>", temp=True
+    )
+    other_part = SimpleNamespace(text="普通临时内容", temp=True)
+    req = SimpleNamespace(
+        contexts=_make_contexts(3),
+        system_prompt="BASE\n\n<memory_diary>系统提示里的旧注入</memory_diary>",
+        extra_user_content_parts=[old_part, other_part],
+        session_id="req-x",
+    )
+    event = FakeEvent("qqgroup:diary1", sender_id="u1")
+    await plugin.on_llm_request(event, req)
+    sp = req.system_prompt
+    check(
+        "diary injected once into system_prompt",
+        sp.count("<memory_diary>") == 1
+        and "主人今天和机器人聊了天" in sp
+        and "旧的原始日记注入" not in sp
+        and "系统提示里的旧注入" not in sp,
+        sp,
+    )
+    check(
+        "diary latest entry only",
+        "更早的旧日记" not in sp and "2026-12-26" in sp,
+        sp,
+    )
+    check(
+        "diary noise cleaned in prompt",
+        "meme_context" not in sp
+        and "显式交代" not in sp
+        and "备注知识块" not in sp,
+        sp,
+    )
+    parts = req.extra_user_content_parts
+    check(
+        "old memory_diary user part removed",
+        all("memory_diary" not in getattr(p, "text", "") for p in parts),
+    )
+    check(
+        "other temp user part kept",
+        any("普通临时内容" in getattr(p, "text", "") for p in parts),
+    )
+    rec = plugin.store.get_session("qqgroup:diary1")
+    stats = rec["stats"]
+    check(
+        "diary stats saved",
+        stats.get("diary_injected") is True
+        and stats.get("diary_entries") == 1
+        and stats.get("diary_chars", 0) > 0,
+        str(stats),
+    )
+
+    status_msgs = await _collect(plugin.cmd_status(event))
+    text = status_msgs[0].text
+    check(
+        "status shows all three layers",
+        "短期上下文" in text and "长期摘要" in text and "日记：已注入" in text,
+        text,
+    )
+
+    # u2 只读自己的日记
+    req2 = SimpleNamespace(contexts=_make_contexts(2), system_prompt="BASE", session_id="y")
+    await plugin.on_llm_request(FakeEvent("qqgroup:diary2", sender_id="u2"), req2)
+    check(
+        "other user gets own diary only",
+        "这是客人的日记内容" in req2.system_prompt
+        and "主人今天和机器人聊了天" not in req2.system_prompt,
+        req2.system_prompt,
+    )
+
+    # 未知发言人即使在同一群也不得拿群主的日记；原有注入保持不变
+    req3 = SimpleNamespace(
+        contexts=_make_contexts(2),
+        system_prompt="BASE\n<memory_diary>原样保留</memory_diary>",
+        extra_user_content_parts=[
+            SimpleNamespace(text="<memory_diary>原样保留的临时块</memory_diary>")
+        ],
+        session_id="z",
+    )
+    await plugin.on_llm_request(FakeEvent("qqgroup:diary1", sender_id="999"), req3)
+    check(
+        "unknown sender no diary injection and old kept",
+        "原样保留" in req3.system_prompt
+        and "主人今天和机器人聊了天" not in req3.system_prompt
+        and req3.system_prompt.count("<memory_diary>") == 1
+        and any(
+            "原样保留的临时块" in getattr(p, "text", "")
+            for p in req3.extra_user_content_parts
+        ),
+        req3.system_prompt,
+    )
+    rec3 = plugin.store.get_session("qqgroup:diary1")
+    check("unknown sender stats no diary", rec3["stats"].get("diary_injected") is False)
+
+    # 关闭日记读取：不动原有 memory_diary 注入
+    plugin_off = plugin_mod.ContextManagerPlugin(
+        context=None,
+        config={**cfg, "diary_enabled": False},
+    )
+    req4 = SimpleNamespace(
+        contexts=_make_contexts(2),
+        system_prompt="BASE\n<memory_diary>关闭时保留</memory_diary>",
+        session_id="w",
+    )
+    await plugin_off.on_llm_request(
+        FakeEvent("qqgroup:diary1", sender_id="u1"), req4
+    )
+    check(
+        "diary disabled preserves original injection",
+        req4.system_prompt.count("<memory_diary>") == 1
+        and "关闭时保留" in req4.system_prompt
+        and "主人今天和机器人聊了天" not in req4.system_prompt,
+        req4.system_prompt,
+    )
+
+    # 固定 diary_user_id 时优先读取指定用户日记
+    plugin_fixed = plugin_mod.ContextManagerPlugin(
+        context=None,
+        config={**cfg, "diary_user_id": "u1"},
+    )
+    req5 = SimpleNamespace(contexts=_make_contexts(2), system_prompt="BASE", session_id="v")
+    await plugin_fixed.on_llm_request(
+        FakeEvent("qqgroup:diary2", sender_id="u2"), req5
+    )
+    check(
+        "fixed diary_user_id overrides sender",
+        "主人今天和机器人聊了天" in req5.system_prompt
+        and "这是客人的日记内容" not in req5.system_prompt,
+        req5.system_prompt,
+    )
 
 
 def main() -> int:
@@ -290,6 +503,7 @@ def main() -> int:
         loop.run_until_complete(test_hook_and_commands(plugin_mod))
         loop.run_until_complete(test_disabled_and_extra_tags(plugin_mod))
         loop.run_until_complete(test_config_clamping(plugin_mod))
+        loop.run_until_complete(test_diary_three_layers(plugin_mod))
     finally:
         loop.close()
         TMP.cleanup()
