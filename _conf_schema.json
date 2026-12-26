@@ -3,31 +3,31 @@
     "type": "bool",
     "default": true,
     "description": "总开关",
-    "hint": "关闭后不再裁剪上下文，但仍会保留已有会话摘要。"
+    "hint": "关闭后不再裁剪上下文、不再注入长期摘要或日记，但仍会保留已有会话摘要。"
   },
   "max_context_tokens": {
     "type": "int",
     "default": 6000,
-    "description": "上下文 token 上限",
-    "hint": "发给模型的历史上下文估算 token 上限；超限时从最早的轮次开始丢弃。设 0 表示不按 token 丢弃，只做清理和保留轮数限制。"
+    "description": "短期上下文 token 上限",
+    "hint": "每次发给模型的短期历史（最近轮次）估算 token 上限；超限时从最早的轮次开始丢弃。长期摘要和日记另算。设 0 表示不按 token 丢弃，只做清理和保留轮数限制。"
   },
   "keep_recent_turns": {
     "type": "int",
     "default": 4,
-    "description": "保留最近几轮",
-    "hint": "按用户消息分轮，保留最近这么多轮对话；最早的一定会被裁剪掉。最少 1，最大 50。"
+    "description": "短期上下文保留最近几轮",
+    "hint": "按用户消息分轮，保留最近这么多轮对话；更早的轮次会压缩进长期摘要。最少 1，最大 50。"
   },
   "max_tool_result_chars": {
     "type": "int",
     "default": 400,
     "description": "旧工具结果最多保留字数",
-    "hint": "较早轮次里的 tool 角色输出会被截断，保留开头和结尾；最近几轮的工具输出保持原样。"
+    "hint": "较早轮次里的 tool 角色输出会被截断，保留开头和结尾；短期上下文里最新一轮的工具输出保持原样。"
   },
   "max_old_message_chars": {
     "type": "int",
     "default": 1200,
     "description": "旧消息最多保留字数",
-    "hint": "较早轮次里的用户、助手长文本会被头尾截断；最近几轮保持原样。"
+    "hint": "短期上下文里较早轮次的用户、助手长文本会被头尾截断；最新一轮保持原样。"
   },
   "max_tool_arg_chars": {
     "type": "int",
@@ -39,7 +39,7 @@
     "type": "bool",
     "default": true,
     "description": "清理历史里的插件注入块",
-    "hint": "去掉历史 user/system 消息中的 system_reminder、*_context 等重复注入块，避免每轮重复携带。"
+    "hint": "去掉历史 user/system 消息中的 system_reminder、*_context、memory_diary 等重复注入块，避免每轮重复携带。"
   },
   "strip_media": {
     "type": "bool",
@@ -50,14 +50,44 @@
   "summary_enabled": {
     "type": "bool",
     "default": true,
-    "description": "启用被丢弃对话的摘要",
-    "hint": "丢弃旧轮次时生成简短摘要并注入系统提示，帮助模型保持连续性；不调用额外模型。"
+    "description": "启用长期上下文摘要",
+    "hint": "把被丢弃的旧轮次压成简短摘要并注入系统提示，跨请求保留，帮助模型保持连续性；不调用额外模型。"
   },
   "summary_max_chars": {
     "type": "int",
     "default": 500,
-    "description": "摘要最大字数",
-    "hint": "摘要最多保留多少字符，超出时删去最旧的摘要行。"
+    "description": "长期摘要最大字数",
+    "hint": "长期摘要最多保留多少字符，超出时删去最旧的摘要行。"
+  },
+  "diary_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "读取并注入记忆日记文件",
+    "hint": "自动读取 astrbot_plugin_memory_diary 里属于当前发言人的最新日记，清理插件杂块后按字数上限注入。读不到或不属于当前发言人时不注入，保留原有日记注入行为。"
+  },
+  "diary_user_id": {
+    "type": "string",
+    "default": "",
+    "description": "固定日记用户 ID",
+    "hint": "留空则按当前发言人/会话归属自动匹配；填了只读取该用户的日记（适合单人用的机器人；群聊多人使用建议留空）。"
+  },
+  "diary_max_entries": {
+    "type": "int",
+    "default": 1,
+    "description": "读取最近几篇日记",
+    "hint": "最多读取最近几天的日记文件，按日期倒序合并；默认只读最近 1 篇。范围 1-20。"
+  },
+  "diary_max_chars": {
+    "type": "int",
+    "default": 1500,
+    "description": "日记最大字数",
+    "hint": "注入的日记正文总字数上限，超出时截断并标记；范围 100-20000。"
+  },
+  "diary_path": {
+    "type": "string",
+    "default": "",
+    "description": "自定义日记路径",
+    "hint": "可填 zip、md 文件或目录路径；相对路径基于 AstrBot 的 data/plugin_data 目录。留空自动使用记忆日记插件数据。"
   },
   "extra_strip_tags": {
     "type": "string",
@@ -69,7 +99,7 @@
     "type": "bool",
     "default": true,
     "description": "日志输出",
-    "hint": "发生裁剪或清理时在 AstrBot 日志里输出一条 [上下文管理] 记录。"
+    "hint": "发生裁剪、清理或日记/摘要注入变化时在 AstrBot 日志里输出一条 [上下文管理] 记录。"
   },
   "reset_admin_only": {
     "type": "bool",
