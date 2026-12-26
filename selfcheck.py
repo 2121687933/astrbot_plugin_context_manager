@@ -5,10 +5,16 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from context_kit.diary import (  # noqa: E402
+    clean_diary_text,
+    load_diary_for_user,
+    read_diary_path,
+)
 from context_kit.engine import (  # noqa: E402
     CompactionSettings,
     SummaryState,
@@ -254,6 +260,192 @@ def test_truncate_text():
     check("truncate_text short untouched", truncate_text("hi", 10) == "hi")
 
 
+def test_diary_cleaning():
+    raw = (
+        "今天和主人聊了天，很开心。\n"
+        "<system_reminder>系统提醒</system_reminder>\n"
+        "<meme_context>表情注入</meme_context>\n"
+        "<long_term_memory>旧记忆块</long_term_memory>\n"
+        "【显式交代】\n"
+        "<knowledge_notes>备注里的知识块</knowledge_notes>\n"
+    )
+    clean = clean_diary_text(raw)
+    check("diary keeps real text", "今天和主人聊了天" in clean, repr(clean))
+    check(
+        "diary strips system blocks",
+        "系统提醒" not in clean
+        and "表情注入" not in clean
+        and "旧记忆块" not in clean
+        and "knowledge_notes" not in clean,
+        repr(clean),
+    )
+    check(
+        "diary cuts notes header",
+        "显式交代" not in clean and "备注里的知识块" not in clean,
+        repr(clean),
+    )
+
+    raw2 = (
+        "正文<rewrite_self>内部草稿不该保留</rewrite_self>"
+        "<self>我很想你</self><explicit>记得吃饭</explicit>（System）\n"
+        "【鱼缸小镇插件 · 背景备注】\n<persona_guard>守护块</persona_guard>"
+    )
+    clean2 = clean_diary_text(raw2)
+    check(
+        "diary keeps self/explicit inner text",
+        "我很想你" in clean2 and "记得吃饭" in clean2 and "<self>" not in clean2,
+        repr(clean2),
+    )
+    check(
+        "diary removes system mark and background notes",
+        "System" not in clean2
+        and "鱼缸小镇" not in clean2
+        and "内部草稿" not in clean2
+        and "守护块" not in clean2,
+        repr(clean2),
+    )
+    check("diary empty input", clean_diary_text("   ") == "")
+
+
+def _write_zip(path: Path, entries: dict[str, str]) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in entries.items():
+            zf.writestr(name, content)
+
+
+def test_diary_reading_and_owner():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        archive = root / "diary_test.zip"
+        _write_zip(
+            archive,
+            {
+                "diaries/20261225.md": "旧日记内容\n【显式交代】旧备注",
+                "diaries/20261226.md": (
+                    "新日记内容" + "，今天也很开心。" * 12
+                    + "\n<meme_context>不该出现</meme_context>"
+                    "\n【显式交代】\n<knowledge_notes>备注知识</knowledge_notes>"
+                ),
+                "sigs/20261226.sig": "ignored",
+            },
+        )
+        r1 = read_diary_path(archive, max_entries=1, max_chars=1000)
+        check("zip diary ok", r1.ok and "新日记内容" in r1.text, r1.error)
+        check("zip diary latest only", "旧日记内容" not in r1.text)
+        check("zip diary label date", "2026-12-26" in r1.text)
+        check(
+            "zip diary cleaned",
+            "meme_context" not in r1.text
+            and "显式交代" not in r1.text
+            and "备注知识" not in r1.text,
+            r1.text,
+        )
+        check("zip diary entries count", len(r1.entries) == 1, str(r1.entries))
+
+        r2 = read_diary_path(archive, max_entries=2, max_chars=1000)
+        check(
+            "zip diary reads 2 entries newest first",
+            len(r2.entries) == 2
+            and r2.text.index("2026-12-26") < r2.text.index("2026-12-25"),
+            r2.text,
+        )
+
+        r3 = read_diary_path(archive, max_entries=1, max_chars=100)
+        check("zip diary respects max chars", len(r3.text) <= 100, str(len(r3.text)))
+        check("zip diary truncated marker", "已截断" in r3.text, r3.text)
+
+        diary_dir = root / "diaries_only"
+        (diary_dir / "diaries").mkdir(parents=True)
+        (diary_dir / "diaries" / "20261227.md").write_text(
+            "目录里的日记", encoding="utf-8"
+        )
+        r4 = read_diary_path(diary_dir)
+        check("directory diary read", r4.ok and "目录里的日记" in r4.text, r4.error)
+
+        single = root / "20261228.md"
+        single.write_text("单文件日记", encoding="utf-8")
+        r5 = read_diary_path(single)
+        check("single md diary read", r5.ok and "单文件日记" in r5.text, r5.error)
+
+        missing = read_diary_path(root / "nope.zip")
+        check("missing diary fails", not missing.ok and bool(missing.error))
+
+        # 归属匹配：用独立数据根，避免复用测试前缀
+        data_root = root / "plugin_data" / "astrbot_plugin_context_manager"
+        md = root / "plugin_data" / "astrbot_plugin_memory_diary"
+        data_root.mkdir(parents=True)
+        md.mkdir(parents=True)
+        (md / "auto_diary_users.json").write_text(
+            json.dumps(
+                {
+                    "users": {
+                        "111": {"umo": "qqgroup:g1", "name": "主人"},
+                        "222": {"umo": "qqgroup:g2", "name": "客人"},
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        _write_zip(md / "diary_111.zip", {"diaries/20261225.md": "111 的私密日记"})
+        _write_zip(md / "diary_222.zip", {"diaries/20261225.md": "222 的日记"})
+        (md / "diary_registry.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "files": {
+                        "diary_111.zip": {
+                            "owner": "111",
+                            "updated": "2026-12-25 04:00:00",
+                        },
+                        "diary_222.zip": {
+                            "owner": "222",
+                            "updated": "2026-12-25 04:00:00",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        o1 = load_diary_for_user(data_root, sender_id="111", umo="qqgroup:g1")
+        check("owner by sender_id", o1.ok and o1.owner == "111" and "111 的私密日记" in o1.text, o1.error)
+
+        o2 = load_diary_for_user(data_root, sender_id="222", umo="qqgroup:g2")
+        check("owner 222 gets own diary", o2.ok and "222 的日记" in o2.text and "111" not in o2.text, o2.text)
+
+        # 群聊 UMO 相同但发言人未知/不是主人：不得拿别人日记
+        leak = load_diary_for_user(data_root, sender_id="999", umo="qqgroup:g1")
+        check("unknown sender gets no diary", not leak.ok and not leak.text, leak.text)
+        check("unknown sender error", bool(leak.error), leak.error)
+
+        # 没有 sender_id 时允许按唯一 UMO 匹配
+        by_umo = load_diary_for_user(data_root, umo="qqgroup:g2")
+        check("empty sender matches unique umo", by_umo.ok and by_umo.owner == "222", by_umo.error)
+
+        # 显式配置用户 ID 优先
+        fixed = load_diary_for_user(data_root, sender_id="222", configured_user_id="111")
+        check("configured user overrides sender", fixed.ok and fixed.owner == "111" and "111 的私密日记" in fixed.text, fixed.error)
+
+        # 显式路径（md 文件）
+        custom = root / "custom.md"
+        custom.write_text("自定义路径日记", encoding="utf-8")
+        by_path = load_diary_for_user(data_root, sender_id="999", diary_path=str(custom))
+        check("custom diary_path read", by_path.ok and "自定义路径日记" in by_path.text, by_path.error)
+
+        # 相对路径基于 plugin_data 目录
+        relative_md = root / "plugin_data" / "relative_diary.md"
+        relative_md.write_text("相对路径日记", encoding="utf-8")
+        by_rel = load_diary_for_user(data_root, sender_id="999", diary_path="relative_diary.md")
+        check("relative diary_path read", by_rel.ok and "相对路径日记" in by_rel.text, by_rel.error)
+
+        with tempfile.TemporaryDirectory() as td2:
+            no_plugin = load_diary_for_user(
+                Path(td2) / "plugin_data" / "empty_root", sender_id="111"
+            )
+            check("missing memory_diary dir is graceful", not no_plugin.ok and bool(no_plugin.error))
+
+
 def test_store():
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "state.json"
@@ -284,6 +476,8 @@ def main() -> int:
     test_media_and_list_content()
     test_no_user_and_empty()
     test_truncate_text()
+    test_diary_cleaning()
+    test_diary_reading_and_owner()
     test_store()
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     return 1 if FAIL else 0
