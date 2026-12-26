@@ -1,8 +1,9 @@
-"""冒烟测试：造最小的 AstrBot 桩，验证 main.py 的钩子/命令/配置接线。"""
+"""冒烟测试：造最小 AstrBot 桩，验证 v1.2.0 缓存友好接线。"""
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib
 import json
 import sys
@@ -31,23 +32,37 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"FAIL  {name} {detail}")
 
 
+class FakeTextPart:
+    def __init__(self, text: str):
+        self.type = "text"
+        self.text = text
+        self._no_save = False
+
+    def mark_as_temp(self):
+        self._no_save = True
+        return self
+
+
 def _make_stubs() -> None:
     astrbot = types.ModuleType("astrbot")
     astrbot.__path__ = []  # type: ignore[attr-defined]
     api = types.ModuleType("astrbot.api")
 
     class _Logger:
+        def __init__(self):
+            self.records: list[str] = []
+
         def warning(self, *a, **k):
-            pass
+            self.records.append(" ".join(str(x) for x in a))
 
         def info(self, *a, **k):
-            pass
+            self.records.append(" ".join(str(x) for x in a))
 
         def debug(self, *a, **k):
             pass
 
         def error(self, *a, **k):
-            pass
+            self.records.append(" ".join(str(x) for x in a))
 
     api.logger = _Logger()
     event_mod = types.ModuleType("astrbot.api.event")
@@ -116,12 +131,41 @@ def _make_stubs() -> None:
     sys.modules["astrbot.api.event"] = event_mod
     sys.modules["astrbot.api.star"] = star_mod
 
+    core = types.ModuleType("astrbot.core")
+    core.__path__ = []  # type: ignore[attr-defined]
+    agent = types.ModuleType("astrbot.core.agent")
+    agent.__path__ = []  # type: ignore[attr-defined]
+    message = types.ModuleType("astrbot.core.agent.message")
+    message.TextPart = FakeTextPart
+    sys.modules["astrbot.core"] = core
+    sys.modules["astrbot.core.agent"] = agent
+    sys.modules["astrbot.core.agent.message"] = message
+
+
+class FakeConfig(dict):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.saved = 0
+
+    async def save_config_async(self):
+        self.saved += 1
+        return True
+
+
+class FakeContext:
+    def __init__(self, conf):
+        self.conf = conf
+
+    def get_config(self, umo=None):
+        return self.conf
+
 
 class FakeEvent:
-    def __init__(self, umo="qqgroup:10001", admin=False, sender_id=""):
+    def __init__(self, umo="qqgroup:10001", admin=False, sender_id="", message_str=""):
         self.unified_msg_origin = umo
         self._admin = admin
         self.sender_id = sender_id
+        self.message_str = message_str
         self.stopped = False
 
     def get_sender_id(self):
@@ -137,7 +181,7 @@ class FakeEvent:
         return SimpleNamespace(text=text)
 
 
-def _make_contexts(n: int = 6) -> list:
+def _make_contexts(n: int = 6) -> list[dict]:
     ctx = []
     for i in range(n):
         ctx.append(
@@ -150,360 +194,257 @@ def _make_contexts(n: int = 6) -> list:
     return ctx
 
 
+def _setup_diary() -> None:
+    base = DATA_ROOT / "astrbot_plugin_memory_diary"
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "auto_diary_users.json").write_text(
+        json.dumps({"users": {"10001": {"umo": "qqgroup:10001", "name": "主人"}}}),
+        encoding="utf-8",
+    )
+    raw = (
+        "今天和主人一起吃了米饭，很开心。\n"
+        "<knowledge_notes>插件噪声</knowledge_notes>\n"
+        "<self>鲸鱼娘</self>\n"
+        "【显式交代】运行资料\n"
+    )
+    with zipfile.ZipFile(base / "diary_test.zip", "w") as zf:
+        zf.writestr("diaries/20261225.md", raw)
+    (base / "diary_registry.json").write_text(
+        json.dumps({"files": {"diary_test.zip": {"owner": "10001", "updated": "2026-12-25"}}}),
+        encoding="utf-8",
+    )
+
+
+def _part_text(part) -> str:
+    if isinstance(part, dict):
+        return str(part.get("text") or "")
+    return str(getattr(part, "text", "") or "")
+
+
 async def _collect(agen):
     return [x async for x in agen]
 
 
-async def test_hook_and_commands(plugin_mod):
+def _new_plugin(plugin_mod, conf):
+    astr_conf = FakeConfig(
+        {
+            "agent": {
+                "config": {
+                    "compression": {
+                        "max_turns": -1,
+                        "trim_turns": 1,
+                        "overflow_strategy": "llm_compress",
+                    }
+                }
+            }
+        }
+    )
+    context = FakeContext(astr_conf)
+    plugin = plugin_mod.ContextManagerPlugin(context=context, config=conf)
+    return plugin, context
+
+
+async def test_read_only_hook(plugin_mod) -> None:
+    print("== 只读钩子与增量摘要 ==")
     cfg = {
         "enabled": True,
         "keep_recent_turns": 2,
-        "max_context_tokens": 0,
         "summary_max_chars": 2000,
+        "diary_enabled": False,
         "log_compactions": False,
     }
-    plugin = plugin_mod.ContextManagerPlugin(context=None, config=cfg)
-    event = FakeEvent("qqgroup:10001", admin=False)
+    plugin, ctx = _new_plugin(plugin_mod, cfg)
+    event = FakeEvent("qqgroup:10001", sender_id="10001")
     req = SimpleNamespace(
         contexts=_make_contexts(6),
         system_prompt="BASE_SYSTEM_PROMPT",
-        session_id="req-session-ignored-when-umo",
+        extra_user_content_parts=[FakeTextPart("已有提示")],
+        session_id="req-session-ignored",
     )
+    before_ctx = copy.deepcopy(req.contexts)
+    before_sys = req.system_prompt
     await plugin.on_llm_request(event, req)
 
-    check("hook trims to last 2 turns", len(req.contexts) == 4, str(len(req.contexts)))
-    check("hook keeps latest turn", req.contexts[-2]["content"].startswith("用户5"), req.contexts[-2]["content"])
-    check("hook removes injected blocks", all("affection_context" not in json.dumps(m, ensure_ascii=False) for m in req.contexts))
+    check("hook does not touch req.contexts", req.contexts == before_ctx)
+    check("hook does not touch system_prompt", req.system_prompt == before_sys)
+    check("hook appends exactly one temporary summary part", len(req.extra_user_content_parts) == 2)
+    summary_part = req.extra_user_content_parts[-1]
+    summary_text = _part_text(summary_part)
     check(
-        "hook injects summary into system_prompt",
-        req.system_prompt.startswith("BASE_SYSTEM_PROMPT")
-        and "<context_manager_summary>" in req.system_prompt
-        and "用户：用户0" in req.system_prompt,
-        req.system_prompt,
+        "summary part has long-term summary",
+        "<context_manager_summary>" in summary_text
+        and "用户：用户0" in summary_text
+        and "用户5" not in summary_text,
+        summary_text,
     )
+    check("summary part is marked temporary", getattr(summary_part, "_no_save", False) is True)
+    check("existing extra part is untouched", _part_text(req.extra_user_content_parts[0]) == "已有提示")
 
-    session_dir = plugin.data_dir
-    state_file = session_dir / "state.json"
-    check("state.json persisted", state_file.exists())
-    state = json.loads(state_file.read_text(encoding="utf-8"))
-    rec = state["sessions"][event.unified_msg_origin]
-    check("stored summary", rec["summary"].startswith("用户："))
-    check("stored stats", rec["stats"]["dropped_turns"] == 4, str(rec["stats"]))
-
-    # 同一会话第二次请求：摘要不重复
-    req2 = SimpleNamespace(contexts=_make_contexts(6), system_prompt="BASE", session_id="x")
-    await plugin.on_llm_request(FakeEvent("qqgroup:10001"), req2)
+    rec = plugin.store.get_session(event.unified_msg_origin)
+    check("stored summary exists", rec["summary"].count("用户：用户0") == 1, rec["summary"])
     check(
-        "summary block not duplicated across requests",
-        req2.system_prompt.count("<context_manager_summary>") == 1,
-        req2.system_prompt,
+        "stored stats counts old turns",
+        rec["stats"]["short_term_turns"] == 1 and rec["stats"]["older_turns"] == 5,
+        str(rec["stats"]),
     )
-    rec2 = json.loads(state_file.read_text(encoding="utf-8"))["sessions"][event.unified_msg_origin]
+    check("stored stats says summary injected", rec["stats"]["summary_injected"] is True)
+
+    req2 = SimpleNamespace(
+        contexts=_make_contexts(6),
+        system_prompt="BASE",
+        extra_user_content_parts=[],
+        session_id="x",
+    )
+    await plugin.on_llm_request(FakeEvent("qqgroup:10001", sender_id="10001"), req2)
+    check("second request still marks summary injected", len(req2.extra_user_content_parts) == 1)
+    rec2 = plugin.store.get_session(event.unified_msg_origin)
     check("summary not duplicated in store", rec2["summary"].count("用户：用户0") == 1, rec2["summary"])
+    check("second request newly summarized 0", rec2["stats"]["newly_summarized_turns"] == 0)
 
-    # 状态命令
-    status_msgs = await _collect(plugin.cmd_status(FakeEvent("qqgroup:10001")))
-    text = status_msgs[0].text
-    check("status command returns plain result", len(status_msgs) == 1)
-    check("status shows stats", "上一次请求" in text and "丢轮 4" in text and "摘要" in text, text)
-    check("status event stopped", FakeEvent("x").stopped is False)
-
-    # 非管理员重置被拒
-    deny_msgs = await _collect(plugin.cmd_reset(FakeEvent("qqgroup:10001", admin=False)))
-    check("non-admin reset rejected", "管理员" in deny_msgs[0].text, deny_msgs[0].text)
-    rec3 = plugin.store.get_session("qqgroup:10001")
-    check("rejected reset keeps summary", bool(rec3["summary"]))
-
-    # 管理员重置成功
-    ok_msgs = await _collect(plugin.cmd_reset(FakeEvent("qqgroup:10001", admin=True)))
-    check("admin reset succeeds", "已清空" in ok_msgs[0].text, ok_msgs[0].text)
-    check("reset clears summary", plugin.store.get_session("qqgroup:10001")["summary"] == "")
-
-    # 帮助命令
-    help_msgs = await _collect(plugin.cmd_help(FakeEvent("qqgroup:10001")))
-    check("help lists commands", "/上下文管理" in help_msgs[0].text and "/上下文重置" in help_msgs[0].text)
-
-    # 重置后新会话状态
-    empty_status = await _collect(plugin.cmd_status(FakeEvent("qqgroup:none")))
-    check("status for fresh session", "还没有" in empty_status[0].text, empty_status[0].text)
-
-
-async def test_disabled_and_extra_tags(plugin_mod):
-    plugin = plugin_mod.ContextManagerPlugin(
-        context=None,
-        config={"enabled": False, "keep_recent_turns": 1},
+    # 已有摘要标签时不重复追加
+    req3 = SimpleNamespace(
+        contexts=_make_contexts(6),
+        system_prompt="BASE",
+        extra_user_content_parts=[FakeTextPart("<context_manager_summary>已有</context_manager_summary>")],
     )
-    req = SimpleNamespace(contexts=_make_contexts(4), system_prompt="S", session_id="x")
-    before = req.system_prompt
-    await plugin.on_llm_request(FakeEvent("qqgroup:off"), req)
-    check("disabled plugin leaves contexts untouched", len(req.contexts) == 8)
-    check("disabled plugin leaves system_prompt untouched", req.system_prompt == before)
-
-    plugin2 = plugin_mod.ContextManagerPlugin(
-        context=None,
-        config={
-            "enabled": True,
-            "keep_recent_turns": 1,
-            "max_context_tokens": 0,
-            "extra_strip_tags": "my_tag, other_tag",
-            "summary_enabled": False,
-            "reset_admin_only": False,
-        },
-    )
-    ctx = [
-        {
-            "role": "user",
-            "content": "正文<my_tag>额外块</my_tag><other_tag>x</other_tag><affection_context>y</affection_context>",
-        },
-        {"role": "assistant", "content": "答"},
-    ]
-    req2 = SimpleNamespace(contexts=ctx, system_prompt="S", session_id="x")
-    await plugin2.on_llm_request(FakeEvent("qqgroup:extra"), req2)
-    merged = json.dumps(req2.contexts, ensure_ascii=False)
-    check("extra_strip_tags cleaned", "my_tag" not in merged and "other_tag" not in merged and "affection_context" not in merged)
-    check("extra_strip_tags keeps real text", "正文" in merged)
-
-    msgs = await _collect(plugin2.cmd_reset(FakeEvent("qqgroup:extra", admin=False)))
-    check("reset_admin_only false allows reset", "已清空" in msgs[0].text or "没有" in msgs[0].text, msgs[0].text)
+    await plugin.on_llm_request(FakeEvent("qqgroup:10001", sender_id="10001"), req3)
+    check("existing summary tag prevents duplicate", len(req3.extra_user_content_parts) == 1)
 
 
-async def test_config_clamping(plugin_mod):
-    plugin = plugin_mod.ContextManagerPlugin(
-        context=None,
-        config={
-            "keep_recent_turns": 0,
-            "max_tool_result_chars": 1,
-            "max_old_message_chars": 1,
-            "summary_max_chars": 1,
-            "max_context_tokens": -5,
-            "diary_max_chars": 1,
-            "diary_max_entries": 100,
-        },
-    )
-    s = plugin._settings()
-    check("keep_recent_turns clamped to >=1", s.keep_recent_turns == 1)
-    check("max_context_tokens clamped to >=0", s.max_context_tokens == 0)
-    check("summary_max_chars clamped", s.summary_max_chars == 100)
-    check("diary_max_chars clamped", plugin._diary_max_chars() == 100)
-    check("diary_max_entries clamped", plugin._diary_max_entries() == 20)
-
-
-def _write_zip(path: Path, entries: dict[str, str]) -> None:
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, content in entries.items():
-            zf.writestr(name, content)
-
-
-async def test_diary_three_layers(plugin_mod):
-    memory_dir = DATA_ROOT / "astrbot_plugin_memory_diary"
-    memory_dir.mkdir(parents=True, exist_ok=True)
-    (memory_dir / "auto_diary_users.json").write_text(
-        json.dumps(
-            {
-                "users": {
-                    "u1": {"umo": "qqgroup:diary1", "name": "主人"},
-                    "u2": {"umo": "qqgroup:diary2", "name": "客人"},
-                }
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    _write_zip(
-        memory_dir / "diary_u1.zip",
-        {
-            "diaries/20261225.md": "更早的旧日记",
-            "diaries/20261226.md": (
-                "主人今天和机器人聊了天。\n"
-                "<meme_context>不该出现的表情块</meme_context>\n"
-                "【显式交代】\n<knowledge_notes>备注知识块</knowledge_notes>"
-            ),
-        },
-    )
-    _write_zip(
-        memory_dir / "diary_u2.zip",
-        {"diaries/20261226.md": "这是客人的日记内容。"},
-    )
-    (memory_dir / "diary_registry.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "files": {
-                    "diary_u1.zip": {
-                        "owner": "u1",
-                        "updated": "2026-12-26 04:00:00",
-                    },
-                    "diary_u2.zip": {
-                        "owner": "u2",
-                        "updated": "2026-12-26 04:00:00",
-                    },
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    check(
-        "hook priority runs after memory_diary",
-        getattr(plugin_mod.ContextManagerPlugin.on_llm_request, "_llm_priority", None)
-        == -100,
-    )
-
+async def test_diary_and_three_layers(plugin_mod) -> None:
+    print("== 日记读取与去重 ==")
+    _setup_diary()
     cfg = {
         "enabled": True,
         "keep_recent_turns": 2,
-        "max_context_tokens": 0,
-        "summary_max_chars": 1000,
-        "log_compactions": False,
+        "summary_max_chars": 2000,
         "diary_enabled": True,
-        "diary_max_entries": 1,
-        "diary_max_chars": 500,
+        "log_compactions": False,
     }
-    plugin = plugin_mod.ContextManagerPlugin(context=None, config=cfg)
-    old_part = SimpleNamespace(
-        text="<memory_diary>\n旧的原始日记注入\n</memory_diary>", temp=True
-    )
-    other_part = SimpleNamespace(text="普通临时内容", temp=True)
+    plugin, ctx = _new_plugin(plugin_mod, cfg)
+    event = FakeEvent("qqgroup:10001", sender_id="10001")
     req = SimpleNamespace(
-        contexts=_make_contexts(3),
-        system_prompt="BASE\n\n<memory_diary>系统提示里的旧注入</memory_diary>",
-        extra_user_content_parts=[old_part, other_part],
-        session_id="req-x",
+        contexts=_make_contexts(6),
+        system_prompt="BASE",
+        extra_user_content_parts=[],
     )
-    event = FakeEvent("qqgroup:diary1", sender_id="u1")
     await plugin.on_llm_request(event, req)
-    sp = req.system_prompt
-    check(
-        "diary injected once into system_prompt",
-        sp.count("<memory_diary>") == 1
-        and "主人今天和机器人聊了天" in sp
-        and "旧的原始日记注入" not in sp
-        and "系统提示里的旧注入" not in sp,
-        sp,
-    )
-    check(
-        "diary latest entry only",
-        "更早的旧日记" not in sp and "2026-12-26" in sp,
-        sp,
-    )
-    check(
-        "diary noise cleaned in prompt",
-        "meme_context" not in sp
-        and "显式交代" not in sp
-        and "备注知识块" not in sp,
-        sp,
-    )
-    parts = req.extra_user_content_parts
-    check(
-        "old memory_diary user part removed",
-        all("memory_diary" not in getattr(p, "text", "") for p in parts),
-    )
-    check(
-        "other temp user part kept",
-        any("普通临时内容" in getattr(p, "text", "") for p in parts),
-    )
-    rec = plugin.store.get_session("qqgroup:diary1")
-    stats = rec["stats"]
-    check(
-        "diary stats saved",
-        stats.get("diary_injected") is True
-        and stats.get("diary_entries") == 1
-        and stats.get("diary_chars", 0) > 0,
-        str(stats),
-    )
+    texts = [_part_text(p) for p in req.extra_user_content_parts]
+    diary_parts = [t for t in texts if "<memory_diary>" in t]
+    check("summary and diary both appended as tail temp parts", len(texts) == 2 and len(diary_parts) == 1, texts)
+    check("diary content cleaned", "米饭" in diary_parts[0] and "插件噪声" not in diary_parts[0] and "显式交代" not in diary_parts[0], diary_parts[0])
+    check("diary part temporary", all(getattr(p, "_no_save", False) for p in req.extra_user_content_parts))
+    rec = plugin.store.get_session(event.unified_msg_origin)
+    check("diary stats injected", rec["stats"]["diary_injected"] is True and rec["stats"]["diary_chars"] > 0)
 
-    status_msgs = await _collect(plugin.cmd_status(event))
-    text = status_msgs[0].text
-    check(
-        "status shows all three layers",
-        "短期上下文" in text and "长期摘要" in text and "日记：已注入" in text,
-        text,
+    # memory_diary 插件已注入：不删除、不重复（换新会话，避免沿用上一个会话的长期摘要）
+    existing = FakeTextPart("<memory_diary>原有日记块</memory_diary>")
+    req2 = SimpleNamespace(
+        contexts=_make_contexts(1),
+        system_prompt="BASE",
+        extra_user_content_parts=[existing],
     )
+    await plugin.on_llm_request(FakeEvent("qqgroup:10002", sender_id="10001"), req2)
+    check("existing diary block preserved", _part_text(req2.extra_user_content_parts[0]) == "<memory_diary>原有日记块</memory_diary>")
+    check("existing diary not duplicated", len(req2.extra_user_content_parts) == 1)
+    rec2 = plugin.store.get_session("qqgroup:10002")
+    check("stats record diary_existing", rec2["stats"]["diary_existing"] is True and rec2["stats"]["diary_injected"] is False)
 
-    # u2 只读自己的日记
-    req2 = SimpleNamespace(contexts=_make_contexts(2), system_prompt="BASE", session_id="y")
-    await plugin.on_llm_request(FakeEvent("qqgroup:diary2", sender_id="u2"), req2)
-    check(
-        "other user gets own diary only",
-        "这是客人的日记内容" in req2.system_prompt
-        and "主人今天和机器人聊了天" not in req2.system_prompt,
-        req2.system_prompt,
-    )
+    # 未知发言人同一群：fail closed，不注入日记
+    req3 = SimpleNamespace(contexts=_make_contexts(2), system_prompt="BASE", extra_user_content_parts=[])
+    await plugin.on_llm_request(FakeEvent("qqgroup:10001", sender_id="99999"), req3)
+    check("unknown sender does not get diary", all("<memory_diary>" not in _part_text(p) for p in req3.extra_user_content_parts))
+    rec3 = plugin.store.get_session("qqgroup:10001")
+    check("unknown sender stats records diary error", "未匹配" in rec3["stats"].get("diary_error", ""), str(rec3["stats"]))
 
-    # 未知发言人即使在同一群也不得拿群主的日记；原有注入保持不变
-    req3 = SimpleNamespace(
-        contexts=_make_contexts(2),
-        system_prompt="BASE\n<memory_diary>原样保留</memory_diary>",
-        extra_user_content_parts=[
-            SimpleNamespace(text="<memory_diary>原样保留的临时块</memory_diary>")
-        ],
-        session_id="z",
-    )
-    await plugin.on_llm_request(FakeEvent("qqgroup:diary1", sender_id="999"), req3)
-    check(
-        "unknown sender no diary injection and old kept",
-        "原样保留" in req3.system_prompt
-        and "主人今天和机器人聊了天" not in req3.system_prompt
-        and req3.system_prompt.count("<memory_diary>") == 1
-        and any(
-            "原样保留的临时块" in getattr(p, "text", "")
-            for p in req3.extra_user_content_parts
-        ),
-        req3.system_prompt,
-    )
-    rec3 = plugin.store.get_session("qqgroup:diary1")
-    check("unknown sender stats no diary", rec3["stats"].get("diary_injected") is False)
 
-    # 关闭日记读取：不动原有 memory_diary 注入
-    plugin_off = plugin_mod.ContextManagerPlugin(
-        context=None,
-        config={**cfg, "diary_enabled": False},
-    )
-    req4 = SimpleNamespace(
-        contexts=_make_contexts(2),
-        system_prompt="BASE\n<memory_diary>关闭时保留</memory_diary>",
-        session_id="w",
-    )
-    await plugin_off.on_llm_request(
-        FakeEvent("qqgroup:diary1", sender_id="u1"), req4
-    )
-    check(
-        "diary disabled preserves original injection",
-        req4.system_prompt.count("<memory_diary>") == 1
-        and "关闭时保留" in req4.system_prompt
-        and "主人今天和机器人聊了天" not in req4.system_prompt,
-        req4.system_prompt,
-    )
+async def test_commands_and_native_config(plugin_mod) -> None:
+    print("== 命令与原生配置应用 ==")
+    cfg = {
+        "enabled": True,
+        "keep_recent_turns": 2,
+        "diary_enabled": False,
+        "log_compactions": False,
+        "reset_admin_only": True,
+    }
+    plugin, ctx = _new_plugin(plugin_mod, cfg)
+    status = await _collect(plugin.cmd_status(FakeEvent("qqgroup:10001", message_str="/上下文管理")))
+    check("status command returns plain result", len(status) == 1)
+    check("status warns native compression not enabled", "未启用" in status[0].text and "上下文管理 应用" in status[0].text, status[0].text)
 
-    # 固定 diary_user_id 时优先读取指定用户日记
-    plugin_fixed = plugin_mod.ContextManagerPlugin(
-        context=None,
-        config={**cfg, "diary_user_id": "u1"},
-    )
-    req5 = SimpleNamespace(contexts=_make_contexts(2), system_prompt="BASE", session_id="v")
-    await plugin_fixed.on_llm_request(
-        FakeEvent("qqgroup:diary2", sender_id="u2"), req5
-    )
+    denied = await _collect(plugin.cmd_status(FakeEvent("qqgroup:10001", admin=False, message_str="/上下文管理 应用")))
+    check("non-admin apply rejected", "管理员" in denied[0].text)
+    check("rejected apply leaves config unchanged", ctx.conf["agent"]["config"]["compression"]["max_turns"] == -1)
+
+    applied = await _collect(plugin.cmd_status(FakeEvent("qqgroup:10001", admin=True, message_str="/上下文管理 应用")))
+    comp = ctx.conf["agent"]["config"]["compression"]
+    check("admin apply succeeds", "已把当前配置" in applied[0].text, applied[0].text)
+    check("native max_turns set to plugin window", comp["max_turns"] == 2 and comp["trim_turns"] == 1, str(comp))
+    check("native config saved", ctx.conf.saved >= 1)
+    check("apply preserves unrelated native settings", comp["overflow_strategy"] == "llm_compress")
+
+    status2 = await _collect(plugin.cmd_status(FakeEvent("qqgroup:10001", message_str="/上下文管理")))
+    check("status shows native limit applied", "已应用，最多保留最近 2 轮" in status2[0].text, status2[0].text)
+
+    # 状态统计展示
+    req = SimpleNamespace(contexts=_make_contexts(6), system_prompt="BASE", extra_user_content_parts=[])
+    await plugin.on_llm_request(FakeEvent("qqgroup:10001", sender_id="10001"), req)
+    status3 = await _collect(plugin.cmd_status(FakeEvent("qqgroup:10001", message_str="/上下文状态")))
     check(
-        "fixed diary_user_id overrides sender",
-        "主人今天和机器人聊了天" in req5.system_prompt
-        and "这是客人的日记内容" not in req5.system_prompt,
-        req5.system_prompt,
+        "status shows three layers",
+        "短期上下文" in status3[0].text
+        and "长期摘要" in status3[0].text
+        and "日记：已关闭" in status3[0].text,
+        status3[0].text,
     )
+    check("status event stopped", FakeEvent("x", message_str="/上下文管理").stopped is False)
+
+    # 重置权限
+    denied_reset = await _collect(plugin.cmd_reset(FakeEvent("qqgroup:10001", admin=False)))
+    check("non-admin reset rejected", "管理员" in denied_reset[0].text)
+    check("rejected reset keeps summary", bool(plugin.store.get_session("qqgroup:10001")["summary"]))
+    ok_reset = await _collect(plugin.cmd_reset(FakeEvent("qqgroup:10001", admin=True)))
+    check("admin reset succeeds", "已清空" in ok_reset[0].text)
+    check("reset clears summary", plugin.store.get_session("qqgroup:10001")["summary"] == "")
+
+    help_msgs = await _collect(plugin.cmd_help(FakeEvent("qqgroup:10001")))
+    check("help lists commands", "/上下文管理" in help_msgs[0].text and "/上下文重置" in help_msgs[0].text)
+    fresh = await _collect(plugin.cmd_status(FakeEvent("qqgroup:none", message_str="/上下文管理")))
+    check("status for fresh session", "还没有" in fresh[0].text, fresh[0].text)
+
+
+async def test_disabled_and_summary_off(plugin_mod) -> None:
+    print("== 关闭开关 ==")
+    plugin, _ = _new_plugin(plugin_mod, {"enabled": False, "keep_recent_turns": 1})
+    req = SimpleNamespace(contexts=_make_contexts(4), system_prompt="S", extra_user_content_parts=[])
+    before = copy.deepcopy(req.contexts)
+    await plugin.on_llm_request(FakeEvent("qqgroup:off", sender_id="10001"), req)
+    check("disabled leaves contexts untouched", req.contexts == before)
+    check("disabled leaves system prompt untouched", req.system_prompt == "S")
+    check("disabled adds no extra parts", req.extra_user_content_parts == [])
+
+    plugin2, _ = _new_plugin(
+        plugin_mod,
+        {"enabled": True, "keep_recent_turns": 2, "summary_enabled": False, "diary_enabled": False},
+    )
+    req2 = SimpleNamespace(contexts=_make_contexts(6), system_prompt="S", extra_user_content_parts=[])
+    await plugin2.on_llm_request(FakeEvent("qqgroup:sumoff", sender_id="10001"), req2)
+    check("summary disabled adds no extra parts", req2.extra_user_content_parts == [])
 
 
 def main() -> int:
-    print("== smoke_test: 上下文管理插件接线 ==")
+    print("== smoke_test: 上下文管理插件 v1.2.0 ==")
     _make_stubs()
     sys.path.insert(0, str(PARENT))
     plugin_mod = importlib.import_module("astrbot_plugin_context_manager.main")
     check("plugin registered class", hasattr(plugin_mod, "ContextManagerPlugin"))
+    check("hook priority is -100", plugin_mod.ContextManagerPlugin.on_llm_request._llm_priority == -100)
     loop = asyncio.new_event_loop()
     try:
-        loop.run_until_complete(test_hook_and_commands(plugin_mod))
-        loop.run_until_complete(test_disabled_and_extra_tags(plugin_mod))
-        loop.run_until_complete(test_config_clamping(plugin_mod))
-        loop.run_until_complete(test_diary_three_layers(plugin_mod))
+        loop.run_until_complete(test_read_only_hook(plugin_mod))
+        loop.run_until_complete(test_diary_and_three_layers(plugin_mod))
+        loop.run_until_complete(test_commands_and_native_config(plugin_mod))
+        loop.run_until_complete(test_disabled_and_summary_off(plugin_mod))
     finally:
         loop.close()
         TMP.cleanup()
