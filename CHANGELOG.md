@@ -1,5 +1,19 @@
 # 更新日志
 
+## v1.2.0
+
+缓存友好重构，修复 v1.1.0 市场审核指出的改写历史/系统提示导致前缀缓存失效的问题。
+
+- 请求钩子改为严格只读：不再赋值或改写 `req.contexts`，不截断旧消息/工具结果/工具参数，不丢弃旧轮次，也不向 `req.system_prompt` 注入或替换内容。
+- 长期上下文摘要改为临时尾部内容：只读取窗口外旧轮次做增量摘要（sha1 去重、按字数保留最新行），仅在当前请求尚未包含 `<context_manager_summary>` 时，通过 `TextPart.mark_as_temp()` 追加到 `req.extra_user_content_parts` 尾部；旧版本回退为带 `_no_save` 的文本 part。
+- 日记读取同样只追加临时尾部 part：若请求里已有 `<memory_diary>` 块（如记忆日记插件已注入），跳过不重复，不删除现有内容；匹配失败仍 fail-closed。
+- 短期上下文裁剪改用 AstrBot 原生上下文压缩：新增管理员命令 `/上下文管理 应用`，把当前配置 `agent.config.compression.max_turns` 设为 `keep_recent_turns`、`trim_turns` 设为 1 并保存；状态和帮助显示原生限制是否已启用。
+- 对齐原生轮数窗口：AstrBot 的 `max_turns` 把当前轮计入上限，`trim_turns=1` 时实际保留当前轮加此前 `max_turns-1` 轮；插件因此只保留此前 `max(0, keep_recent_turns-1)` 轮，更早的轮次才生成长期摘要，避免最旧一轮被原生裁掉却漏进摘要。
+- 配置精简为 11 项：`enabled`、`keep_recent_turns`、`summary_enabled`、`summary_max_chars`、`diary_enabled`、`diary_user_id`、`diary_max_entries`、`diary_max_chars`、`diary_path`、`log_compactions`、`reset_admin_only`；移除旧的 token 截断、旧文本截断、注入块清理等改写历史的配置项。
+- `context_kit/engine.py` 重写为只读的 `analyze_contexts`，统计字段新增 `short_term_turns`、`older_turns`、`newly_summarized_turns`、`summary_changed`、`summary_injected`、`diary_existing`、`diary_error` 等。
+- 新增/重写 `selfcheck.py`、`smoke_test.py`，覆盖只读钩子、尾部临时追加、已有标签去重、日记归属、原生配置应用、权限控制和关闭开关。
+- 同步更新 README、配置说明、元数据版本号（1.2.0）。
+
 ## v1.1.0
 
 调整为「短期上下文 + 长期上下文摘要 + 日记文件」三层模式。
