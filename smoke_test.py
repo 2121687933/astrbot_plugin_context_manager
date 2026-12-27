@@ -1,4 +1,4 @@
-"""冒烟测试：造最小 AstrBot 桩，验证 v1.2.0 缓存友好接线。"""
+"""冒烟测试：造最小 AstrBot 桩，验证 v1.3.0 上下文管理与用量指令。"""
 
 from __future__ import annotations
 
@@ -155,9 +155,39 @@ class FakeConfig(dict):
 class FakeContext:
     def __init__(self, conf):
         self.conf = conf
+        self.provider = None
+        self.conversation_manager = None
 
     def get_config(self, umo=None):
         return self.conf
+
+    async def get_using_provider_async(self, umo=None, **kwargs):
+        return self.provider
+
+
+class FakeProvider:
+    def __init__(self, max_tokens=1000000, model="deepseek/deepseek-flash"):
+        self.provider_config = {
+            "model": model,
+            "max_context_tokens": max_tokens,
+        }
+
+
+class FakeConversation:
+    def __init__(self, history=None, token_usage=0):
+        self.history = json.dumps(history or [], ensure_ascii=False)
+        self.token_usage = token_usage
+
+
+class FakeConversationManager:
+    def __init__(self, conversation=None):
+        self.conversation = conversation
+
+    async def get_curr_conversation_id(self, umo):
+        return "cid" if self.conversation is not None else None
+
+    async def get_conversation(self, umo, cid):
+        return self.conversation
 
 
 class FakeEvent:
@@ -408,7 +438,12 @@ async def test_commands_and_native_config(plugin_mod) -> None:
     check("reset clears summary", plugin.store.get_session("qqgroup:10001")["summary"] == "")
 
     help_msgs = await _collect(plugin.cmd_help(FakeEvent("qqgroup:10001")))
-    check("help lists commands", "/上下文管理" in help_msgs[0].text and "/上下文重置" in help_msgs[0].text)
+    check(
+        "help lists commands",
+        "/上下文管理" in help_msgs[0].text
+        and "/上下文重置" in help_msgs[0].text
+        and "/上下文用量" in help_msgs[0].text,
+    )
     fresh = await _collect(plugin.cmd_status(FakeEvent("qqgroup:none", message_str="/上下文管理")))
     check("status for fresh session", "还没有" in fresh[0].text, fresh[0].text)
 
@@ -432,8 +467,102 @@ async def test_disabled_and_summary_off(plugin_mod) -> None:
     check("summary disabled adds no extra parts", req2.extra_user_content_parts == [])
 
 
+async def test_usage_command(plugin_mod) -> None:
+    print("== 上下文空间用量指令 ==")
+    cfg = {
+        "enabled": True,
+        "keep_recent_turns": 4,
+        "diary_enabled": False,
+        "log_compactions": False,
+    }
+    plugin, ctx = _new_plugin(plugin_mod, cfg)
+    history = _make_contexts(3)
+    ctx.provider = FakeProvider(max_tokens=200000, model="deepseek/deepseek-flash")
+    ctx.conversation_manager = FakeConversationManager(
+        FakeConversation(history=history, token_usage=50000)
+    )
+
+    event = FakeEvent("qqgroup:10001", message_str="/上下文用量")
+    msgs = await _collect(plugin.cmd_usage(event))
+    text = msgs[0].text
+    check("usage command stops event", event.stopped is True)
+    check(
+        "usage prints model and provider limit",
+        "模型：deepseek/deepseek-flash" in text
+        and "上下文上限：200,000 tokens（当前模型配置）" in text,
+        text,
+    )
+    check(
+        "usage prints real token usage and remaining",
+        "已用：50,000 tokens（25.00%）" in text
+        and "剩余：150,000 tokens（75.00%）" in text
+        and "█" in text and "░" in text,
+        text,
+    )
+    check(
+        "usage prints history count and source",
+        "对话历史：6 条消息 / 3 轮" in text
+        and "数据来源：最近一次模型调用的 token 统计" in text,
+        text,
+    )
+    check("usage prints three-layer status", "长期摘要/日记" in text, text)
+
+    alt = await _collect(
+        plugin.cmd_status(FakeEvent("qqgroup:10001", message_str="/上下文管理 用量"))
+    )
+    check("status subcommand delegates to usage", "本对话上下文空间使用情况" in alt[0].text)
+
+    # 没有真实用量时按历史估算，并标注估算
+    ctx.conversation_manager = FakeConversationManager(
+        FakeConversation(
+            history=[
+                {"role": "user", "content": "abcd"},
+                {"role": "assistant", "content": "你好"},
+            ],
+            token_usage=0,
+        )
+    )
+    ctx.provider = FakeProvider(max_tokens=1000)
+    estimated = await _collect(
+        plugin.cmd_usage(FakeEvent("qqgroup:10001", message_str="/上下文空间"))
+    )
+    check(
+        "usage falls back to history estimate",
+        "已用：2 tokens（0.20%（估算））" in estimated[0].text
+        and "数据来源：根据对话历史估算（尚无模型用量记录）" in estimated[0].text,
+        estimated[0].text,
+    )
+
+    # 超上限提示
+    ctx.conversation_manager = FakeConversationManager(
+        FakeConversation(history=history, token_usage=1500)
+    )
+    over = await _collect(
+        plugin.cmd_usage(FakeEvent("qqgroup:10001", message_str="/上下文用量"))
+    )
+    check(
+        "usage reports overflow",
+        "超出上限：500 tokens" in over[0].text and "150.00%" in over[0].text,
+        over[0].text,
+    )
+
+    # 无对话记录且无 provider：降级但不抛异常
+    ctx.provider = None
+    ctx.conversation_manager = FakeConversationManager(None)
+    none = await _collect(
+        plugin.cmd_usage(FakeEvent("qqgroup:none", message_str="/上下文用量"))
+    )
+    check(
+        "usage handles missing conversation and provider",
+        "上下文上限：未知" in none[0].text
+        and "当前会话还没有保存的对话" in none[0].text
+        and "已用：0 tokens" in none[0].text,
+        none[0].text,
+    )
+
+
 def main() -> int:
-    print("== smoke_test: 上下文管理插件 v1.2.0 ==")
+    print("== smoke_test: 上下文管理插件 v1.3.0 ==")
     _make_stubs()
     sys.path.insert(0, str(PARENT))
     plugin_mod = importlib.import_module("astrbot_plugin_context_manager.main")
@@ -444,6 +573,7 @@ def main() -> int:
         loop.run_until_complete(test_read_only_hook(plugin_mod))
         loop.run_until_complete(test_diary_and_three_layers(plugin_mod))
         loop.run_until_complete(test_commands_and_native_config(plugin_mod))
+        loop.run_until_complete(test_usage_command(plugin_mod))
         loop.run_until_complete(test_disabled_and_summary_off(plugin_mod))
     finally:
         loop.close()
