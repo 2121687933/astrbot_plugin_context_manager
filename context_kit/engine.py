@@ -121,6 +121,65 @@ def truncate_text(text: str, limit: int, marker: str = "\n…[已压缩]…\n") 
     return text[:head] + marker + (text[-tail:] if tail > 0 else "")
 
 
+_EMOJI_TOKEN_RE = re.compile(
+    "[\u200d\u2600-\u27bf\ufe00-\ufe0f\U0001f000-\U0001faff]"
+)
+_IMAGE_TOKEN_ESTIMATE = 765
+_AUDIO_TOKEN_ESTIMATE = 500
+
+
+def estimate_text_tokens(text: str) -> int:
+    """估算文本 token 数，规则与 AstrBot 默认 EstimateTokenCounter 一致。"""
+    if not isinstance(text, str) or not text:
+        return 0
+    if text.isascii():
+        return int(len(text) * 0.3)
+    chinese_count = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
+    emoji_count = len(_EMOJI_TOKEN_RE.findall(text))
+    other_count = len(text) - chinese_count - emoji_count
+    return int(chinese_count * 0.6 + emoji_count * 2.0 + other_count * 0.3)
+
+
+def estimate_context_tokens(messages: list[Any] | None) -> int:
+    """粗略估算对话消息列表的上下文 token 数（仅在缺少 provider 用量时回退）。"""
+    if not isinstance(messages, list) or not messages:
+        return 0
+    total = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += estimate_text_tokens(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    total += estimate_text_tokens(part)
+                    continue
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "")
+                if ptype in ("image_url", "input_image", "image"):
+                    total += _IMAGE_TOKEN_ESTIMATE
+                elif ptype in ("audio_url", "input_audio", "audio"):
+                    total += _AUDIO_TOKEN_ESTIMATE
+                elif ptype in ("thinking", "reasoning", "think"):
+                    total += estimate_text_tokens(
+                        str(part.get("thinking") or part.get("text") or "")
+                    )
+                else:
+                    total += estimate_text_tokens(str(part.get("text") or ""))
+        tool_calls = msg.get("tool_calls")
+        if tool_calls:
+            try:
+                total += estimate_text_tokens(
+                    json.dumps(tool_calls, ensure_ascii=False, default=str)
+                )
+            except Exception:
+                total += estimate_text_tokens(str(tool_calls))
+    return total
+
+
 def _plain_text(content: Any) -> str:
     if isinstance(content, str):
         return content
