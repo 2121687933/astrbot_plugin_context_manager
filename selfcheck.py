@@ -17,6 +17,8 @@ from context_kit.engine import (  # noqa: E402
     CompactionSettings,
     SummaryState,
     analyze_contexts,
+    estimate_context_tokens,
+    estimate_text_tokens,
     split_turns,
     strip_blocks,
     truncate_text,
@@ -115,6 +117,34 @@ def test_engine() -> None:
 
     stats4, state4 = analyze_contexts(None, settings)
     check("empty contexts is safe", stats4.before_messages == 0 and state4.summary == "")
+
+    check("empty text token estimate is zero", estimate_text_tokens("") == 0)
+    check("ascii token estimate", estimate_text_tokens("abcd") == 1)
+    check("chinese token estimate", estimate_text_tokens("你好世界") == 2)
+    check("emoji token estimate", estimate_text_tokens("😀") == 2)
+    check(
+        "message list token estimate includes text and media",
+        estimate_context_tokens(
+            [
+                {"role": "user", "content": "abcd"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "x"}},
+                        {"type": "audio_url", "audio_url": {"url": "y"}},
+                        {"type": "text", "text": "abcd"},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "t", "arguments": "{}"}}],
+                },
+            ]
+        )
+        >= 1 + 765 + 500 + 1,
+    )
+    check("empty message list token estimate is zero", estimate_context_tokens(None) == 0)
 
 
 def test_store() -> None:
