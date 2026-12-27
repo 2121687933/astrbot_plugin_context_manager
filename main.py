@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,8 @@ from .context_kit.engine import (
     CompactionStats,
     SummaryState,
     analyze_contexts,
+    estimate_context_tokens,
+    split_turns,
 )
 from .context_kit.store import ContextStore
 
@@ -32,11 +35,11 @@ except Exception:  # pragma: no cover - 旧版本/离线环境回退为 dict par
 
 PLUGIN_NAME = "astrbot_plugin_context_manager"
 PLUGIN_AUTHOR = "大肥鱼"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.3.0"
 PLUGIN_DESC = (
     "让机器人只读取短期上下文、长期上下文摘要和当前用户的记忆日记文件："
     "短期轮数交给 AstrBot 原生上下文压缩裁剪，长期摘要与日记作为临时尾部内容追加，"
-    "不改写历史消息与系统提示，缓存命中更稳定。"
+    "不改写历史消息与系统提示，缓存命中更稳定；支持用 /上下文用量 查看本对话上下文空间占用。"
 )
 
 
@@ -109,15 +112,25 @@ def _cmd_head_pattern(command: str, aliases: set[str]) -> re.Pattern[str]:
 
 
 STATUS_ALIASES = {"上下文状态", "上下文统计", "contextmgr", "ctxmgr", "ctxstatus"}
+USAGE_ALIASES = {
+    "上下文空间",
+    "上下文占用",
+    "上下文使用",
+    "contextusage",
+    "ctxusage",
+    "ctxspace",
+}
 RESET_ALIASES = {"上下文重置", "重置上下文摘要", "contextreset", "ctxreset"}
 HELP_ALIASES = {"上下文帮助", "上下文说明", "contexthelp", "ctxhelp"}
 
 STATUS_RE = _cmd_pattern("上下文管理", STATUS_ALIASES)
+USAGE_RE = _cmd_pattern("上下文用量", USAGE_ALIASES)
 RESET_RE = _cmd_pattern("上下文重置", RESET_ALIASES)
 HELP_RE = _cmd_pattern("上下文帮助", HELP_ALIASES)
 STATUS_HEAD_RE = _cmd_head_pattern("上下文管理", STATUS_ALIASES)
 
 _APPLY_WORDS = {"应用", "应用短期", "apply", "apply-native", "native"}
+_USAGE_WORDS = {"用量", "空间", "占用", "使用", "usage", "space", "token", "tokens"}
 
 _DIARY_TAG = "memory_diary"
 _SUMMARY_TAG = "context_manager_summary"
@@ -194,6 +207,25 @@ def _diary_block(text: str) -> str:
         f"{text}\n"
         "</memory_diary>"
     )
+
+
+def _format_count(value: int) -> str:
+    try:
+        return f"{int(value):,}"
+    except Exception:
+        return str(value)
+
+
+def _progress_bar(ratio: float, width: int = 20) -> str:
+    try:
+        ratio = float(ratio)
+    except Exception:
+        ratio = 0.0
+    ratio = max(0.0, min(1.0, ratio))
+    filled = int(ratio * width + 0.5)
+    if ratio > 0 and filled == 0:
+        filled = 1
+    return "[" + "█" * filled + "░" * (width - filled) + "]"
 
 
 @register(PLUGIN_NAME, PLUGIN_AUTHOR, PLUGIN_DESC, PLUGIN_VERSION)
@@ -485,6 +517,221 @@ class ContextManagerPlugin(Star):
             f"（{self._diary_max_entries()} 篇/{self._diary_max_chars()} 字）"
         )
 
+    async def _provider_for(self, event: Any) -> Any | None:
+        ctx = self.context
+        if ctx is None:
+            return None
+        umo = self._session_origin(event, None) or None
+        for name in ("get_using_provider_async", "get_using_provider"):
+            getter = getattr(ctx, name, None)
+            if not callable(getter):
+                continue
+            try:
+                value = getter(umo) if umo else getter()
+                if inspect.isawaitable(value):
+                    value = await value
+                if value is not None:
+                    return value
+            except Exception:
+                continue
+        return None
+
+    def _provider_model_name(self, provider: Any) -> str:
+        if provider is None:
+            return ""
+        cfg = getattr(provider, "provider_config", None)
+        if isinstance(cfg, dict):
+            for key in ("model", "model_name", "id"):
+                value = cfg.get(key)
+                if value:
+                    return str(value)
+        for name in ("get_model",):
+            getter = getattr(provider, name, None)
+            if callable(getter):
+                try:
+                    value = getter()
+                    if value:
+                        return str(value)
+                except Exception:
+                    pass
+        for attr in ("model", "model_name"):
+            value = getattr(provider, attr, None)
+            if value:
+                return str(value)
+        return ""
+
+    async def _context_window_for(
+        self, event: Any, provider: Any | None
+    ) -> tuple[int, str, str]:
+        max_tokens = 0
+        source = ""
+        model = self._provider_model_name(provider)
+        if provider is not None:
+            cfg = getattr(provider, "provider_config", None)
+            if isinstance(cfg, dict):
+                try:
+                    max_tokens = int(cfg.get("max_context_tokens") or 0)
+                except Exception:
+                    max_tokens = 0
+                if max_tokens > 0:
+                    source = "当前模型配置"
+        if max_tokens <= 0 and model:
+            try:
+                from astrbot.core.utils.llm_metadata import LLM_METADATAS
+
+                meta = LLM_METADATAS.get(model)
+                if isinstance(meta, dict):
+                    limit = meta.get("limit") or {}
+                    max_tokens = int(limit.get("context") or 0)
+                    if max_tokens > 0:
+                        source = "模型元数据"
+            except Exception:
+                pass
+        if max_tokens <= 0:
+            compression = self._compression_dict(self._get_config(event)) or {}
+            try:
+                max_tokens = int(compression.get("fallback_max_tokens") or 0)
+            except Exception:
+                max_tokens = 0
+            if max_tokens > 0:
+                source = "AstrBot 回退上限"
+        return max_tokens, model, source
+
+    async def _conversation_for(self, event: Any) -> tuple[Any | None, str]:
+        mgr = getattr(self.context, "conversation_manager", None)
+        if mgr is None:
+            mgr = getattr(self.context, "conversations", None)
+        if mgr is None:
+            return None, "无法读取 AstrBot 对话管理器"
+        umo = self._session_origin(event, None)
+        if not umo:
+            return None, "缺少会话标识"
+        getter = getattr(mgr, "get_curr_conversation_id", None)
+        cid = None
+        if callable(getter):
+            try:
+                cid = getter(umo)
+                if inspect.isawaitable(cid):
+                    cid = await cid
+            except Exception as exc:
+                return None, f"读取当前对话失败：{exc}"
+        if not cid:
+            return None, "当前会话还没有保存的对话"
+        getter = getattr(mgr, "get_conversation", None)
+        if not callable(getter):
+            return None, "当前 AstrBot 不支持读取对话记录"
+        try:
+            conv = getter(umo, cid)
+            if inspect.isawaitable(conv):
+                conv = await conv
+        except Exception as exc:
+            return None, f"读取对话记录失败：{exc}"
+        if conv is None:
+            return None, "当前会话还没有保存的对话"
+        return conv, ""
+
+    def _conversation_history(self, conv: Any) -> list[dict]:
+        raw = getattr(conv, "history", "")
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)]
+        if isinstance(raw, str) and raw.strip():
+            try:
+                data = json.loads(raw)
+            except Exception:
+                return []
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict)]
+        return []
+
+    async def _usage_text(self, event: Any) -> str:
+        session = self._session_key(event)
+        rec = self.store.get_session(session)
+        stats = rec.get("stats") or {}
+        provider = await self._provider_for(event)
+        max_tokens, model, limit_source = await self._context_window_for(event, provider)
+        conv, conv_error = await self._conversation_for(event)
+        history = self._conversation_history(conv) if conv is not None else []
+
+        raw_usage = 0
+        if conv is not None:
+            try:
+                raw_usage = max(0, int(getattr(conv, "token_usage", 0) or 0))
+            except Exception:
+                raw_usage = 0
+
+        lines = ["本对话上下文空间使用情况："]
+        if model:
+            lines.append(f"模型：{model}")
+        if max_tokens > 0:
+            limit_note = f"（{limit_source}）" if limit_source else ""
+            lines.append(f"上下文上限：{_format_count(max_tokens)} tokens{limit_note}")
+        else:
+            lines.append("上下文上限：未知（未配置模型 max_context_tokens）")
+
+        if raw_usage > 0:
+            used = raw_usage
+            estimated = False
+            source = "最近一次模型调用的 token 统计"
+        elif history:
+            used = estimate_context_tokens(history)
+            estimated = True
+            source = "根据对话历史估算（尚无模型用量记录）"
+        else:
+            used = 0
+            estimated = False
+            source = "暂无模型用量记录"
+
+        if max_tokens > 0:
+            ratio = used / max_tokens
+            pct = ratio * 100.0
+            used_note = "（估算）" if estimated else ""
+            lines.append(f"已用：{_format_count(used)} tokens（{pct:.2f}%{used_note}）")
+            if used > max_tokens:
+                lines.append(
+                    f"超出上限：{_format_count(used - max_tokens)} tokens"
+                )
+            else:
+                lines.append(
+                    f"剩余：{_format_count(max_tokens - used)} tokens"
+                    f"（{max(0.0, 100.0 - pct):.2f}%）"
+                )
+            lines.append(f"空间占用：{_progress_bar(ratio)} {pct:.2f}%")
+        else:
+            used_note = "（估算）" if estimated else ""
+            lines.append(f"已用：{_format_count(used)} tokens{used_note}")
+
+        if conv_error:
+            lines.append(f"对话历史：{conv_error}")
+        elif history:
+            _prefix, groups = split_turns(history)
+            lines.append(f"对话历史：{len(history)} 条消息 / {len(groups)} 轮")
+        else:
+            lines.append("对话历史：0 条消息 / 0 轮")
+
+        lines.append(self._native_status_text(event))
+        summary = rec.get("summary") or ""
+        if stats:
+            lines.append(
+                f"长期摘要：{len(summary)} 字"
+                f"（上次请求追加={'是' if stats.get('summary_injected') else '否'}）"
+            )
+            if stats.get("diary_injected"):
+                lines.append(
+                    f"日记：{int(stats.get('diary_chars') or 0)} 字（上次请求已追加）"
+                )
+            elif stats.get("diary_existing"):
+                lines.append(
+                    f"日记：{int(stats.get('diary_chars') or 0)} 字（记忆日记插件已注入）"
+                )
+            elif stats.get("diary_error"):
+                lines.append(f"日记：未注入（{stats.get('diary_error')}）")
+            else:
+                lines.append("日记：上次请求未追加")
+        else:
+            lines.append("长期摘要/日记：当前会话还没有上次请求记录")
+        lines.append(f"数据来源：{source}")
+        return "\n".join(lines)
+
     def _native_status_text(self, event: Any) -> str:
         s = self._settings()
         native_turns = self._native_max_turns(event)
@@ -564,6 +811,9 @@ class ContextManagerPlugin(Star):
         text = self._message_text(event)
         match = STATUS_HEAD_RE.match(text or "")
         rest = (text[match.end():] if match else "").strip().lower()
+        if rest in _USAGE_WORDS:
+            yield event.plain_result(await self._usage_text(event))
+            return
         if rest in _APPLY_WORDS:
             if _cfg_bool(self.cfg, "reset_admin_only", True) and not self._is_admin(event):
                 yield event.plain_result(
@@ -574,6 +824,11 @@ class ContextManagerPlugin(Star):
             yield event.plain_result(message)
             return
         yield event.plain_result(self._status_text(event))
+
+    @filter.regex(USAGE_RE)
+    async def cmd_usage(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield event.plain_result(await self._usage_text(event))
 
     @filter.regex(RESET_RE)
     async def cmd_reset(self, event: AstrMessageEvent):
@@ -605,6 +860,8 @@ class ContextManagerPlugin(Star):
             "不会串用别人的日记。\n\n"
             "命令（可省略开头的 /）：\n"
             "/上下文管理 或 /上下文状态 —— 看三层上下文统计与原生短期限制状态\n"
+            "/上下文用量 或 /上下文空间 —— 查看本对话上下文空间用量、上限、剩余和占用比例\n"
+            "/上下文管理 用量 —— 同上，查看本对话上下文空间占用\n"
             "/上下文管理 应用 —— 管理员：把原生短期限制设为插件设置轮数并保存配置\n"
             "/上下文重置 —— 清空当前会话的长期摘要和统计（默认仅管理员）\n"
             "/上下文帮助 —— 显示本说明\n\n"
